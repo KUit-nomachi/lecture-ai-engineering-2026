@@ -125,7 +125,7 @@ def open_index(path: Path):
 
 
 def search(query: str) -> list[dict]:
-    """質問を埋め込み、近いページを最大RAG_TOP_K件返す。"""
+    """質問を埋め込み、近いページと同じ資料内の前後1ページを返す。"""
     if not isinstance(query, str) or not query.strip():
         raise ValueError("検索語が空です。")
     with open_index(RAG_DB) as db:
@@ -135,7 +135,60 @@ def search(query: str) -> list[dict]:
                    vec_distance_cosine(embedding, ?) AS distance
             FROM chunks ORDER BY distance, page_id LIMIT ?
         """, (sqlite_vec.serialize_float32(vector), RAG_TOP_K))
-        return [dict(row) for row in rows]
+        hits = [dict(row) for row in rows]
+    return expand_with_neighbor_pages(hits)
+
+
+def expand_with_neighbor_pages(hits: list[dict]) -> list[dict]:
+    """各検索ヒットについて、同じ資料内で前後1ページを本文付きで追加する。"""
+    pages = load_pages(RAG_SOURCE)
+    document_pages = defaultdict(list)
+    for page in pages:
+        document_pages[page["document_id"]].append(page)
+
+    page_index = {
+        page["page_id"]: (document_id, index)
+        for document_id, pages_in_document in document_pages.items()
+        for index, page in enumerate(pages_in_document)
+    }
+    expanded = []
+    seen = set()
+
+    for hit in hits:
+        page_id = hit["page_id"]
+        location = page_index.get(page_id)
+        previous_page = None
+        next_page = None
+        if location:
+            document_id, index = location
+            pages_in_document = document_pages[document_id]
+            if index > 0:
+                previous_page = pages_in_document[index - 1]
+            if index + 1 < len(pages_in_document):
+                next_page = pages_in_document[index + 1]
+
+        context = [page for page in (hit, previous_page, next_page) if page is not None]
+        for page in context:
+            candidate_id = page["page_id"]
+            if candidate_id in seen:
+                continue
+            if candidate_id == page_id:
+                candidate = dict(hit)
+            else:
+                candidate = dict(page)
+                candidate["relation"] = "previous" if page is previous_page else "next"
+            expanded.append(candidate)
+            seen.add(candidate_id)
+
+        if page_id in seen:
+            hit_index = next(i for i, page in enumerate(expanded) if page["page_id"] == page_id)
+            expanded[hit_index]["previous_page"] = dict(previous_page) if previous_page else None
+            expanded[hit_index]["next_page"] = dict(next_page) if next_page else None
+            expanded[hit_index]["context_pages"] = [
+                dict(page) for page in (previous_page, next_page) if page is not None
+            ]
+
+    return expanded
 
 
 def search_graph(query: str) -> dict:

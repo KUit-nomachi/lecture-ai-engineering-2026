@@ -35,6 +35,7 @@ def test_built_index_can_be_searched(materials, monkeypatch):
     assert result["pages"] == 2  # 第5回の資料は検索対象に含めない
     assert all("章" in text and "ページ" in text for text in texts)
     monkeypatch.setattr(retrieval, "RAG_DB", database)
+    monkeypatch.setattr(retrieval, "RAG_SOURCE", source)
     monkeypatch.setattr(retrieval, "embed_text", lambda *_: [1, 0])
     hits = retrieval.search("質問")
     assert [h["page_id"] for h in hits] == ["lec01-main-p001", "lec02-main-p001"]
@@ -54,3 +55,50 @@ def test_existing_index_survives_failed_rebuild(materials):
         build_index(source, database, rebuild=True, embedder=embed)
     assert database.read_bytes() == before
     assert not list(database.parent.glob(".rag-build-*"))
+
+
+def test_search_expands_each_hit_with_neighbor_pages(tmp_path, monkeypatch):
+    source = tmp_path / "lectures.json"
+    source.write_text(json.dumps([
+        {
+            "id": "lec01-main",
+            "title": "講義1",
+            "content": [
+                {
+                    "section": "章",
+                    "content": [
+                        {"id": "lec01-main-p001", "title": "前", "page": 1, "content": "本文前"},
+                        {"id": "lec01-main-p002", "title": "検索", "page": 2, "content": "本文検索"},
+                        {"id": "lec01-main-p003", "title": "次", "page": 3, "content": "本文次"},
+                    ],
+                }
+            ],
+        },
+        {
+            "id": "lec02-main",
+            "title": "講義2",
+            "content": [
+                {
+                    "section": "章",
+                    "content": [
+                        {"id": "lec02-main-p001", "title": "別資料", "page": 1, "content": "別資料本文"},
+                    ],
+                }
+            ],
+        },
+    ], ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(retrieval, "RAG_SOURCE", source)
+
+    expanded = retrieval.expand_with_neighbor_pages([
+        {"page_id": "lec01-main-p002", "document_id": "lec01-main", "content": "本文検索", "distance": 0.1}
+    ])
+
+    assert [page["page_id"] for page in expanded] == [
+        "lec01-main-p002",
+        "lec01-main-p001",
+        "lec01-main-p003",
+    ]
+    assert len({page["page_id"] for page in expanded}) == len(expanded)
+    hit = expanded[0]
+    assert hit["previous_page"]["content"] == "本文前"
+    assert hit["next_page"]["content"] == "本文次"
